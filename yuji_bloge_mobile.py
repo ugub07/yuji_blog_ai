@@ -3,7 +3,6 @@ import json
 import os
 import re
 import zipfile
-import time
 import warnings
 import streamlit as st
 from PIL import Image
@@ -55,6 +54,8 @@ if "processed_upload_token" not in st.session_state:
     st.session_state["processed_upload_token"] = ""
 if "result_data" not in st.session_state:
     st.session_state["result_data"] = None
+if "paste_target" not in st.session_state:
+    st.session_state["paste_target"] = "본문 사진"
 
 
 # ==========================================
@@ -76,6 +77,16 @@ def process_to_light_image(file_bytes, max_dim=380):
         return Image.open(buf)
     except Exception:
         return None
+
+
+def append_images_from_bytes_list(bytes_list, target_key):
+    added = 0
+    for b in bytes_list:
+        im = process_to_light_image(b)
+        if im:
+            st.session_state[target_key].append(im)
+            added += 1
+    return added
 
 
 # ==========================================
@@ -125,20 +136,27 @@ def salvage_broken_json(raw_str):
         salvaged["titles"] = re.findall(r'"(.*?)"', t_match.group(1))
 
     m_tag = re.search(r'"main_image_tags"\s*:\s*"(.*?)"', s)
-    if m_tag: salvaged["main_image_tags"] = m_tag.group(1)
+    if m_tag:
+        salvaged["main_image_tags"] = m_tag.group(1)
 
     m_intro = re.search(r'"intro_description"\s*:\s*"(.*?)"', s)
-    if m_intro: salvaged["intro_description"] = m_intro.group(1)
+    if m_intro:
+        salvaged["intro_description"] = m_intro.group(1)
 
     m_bridge = re.search(r'"intro_bridge"\s*:\s*"(.*?)"', s)
-    if m_bridge: salvaged["intro_bridge"] = m_bridge.group(1)
+    if m_bridge:
+        salvaged["intro_bridge"] = m_bridge.group(1)
 
     s_match = re.search(r'"summary_table_data"\s*:\s*\[(.*?)\]', s, re.DOTALL)
     if s_match:
         rows = re.findall(r'\{\s*"항목"\s*:\s*"(.*?)"\s*,\s*"내용"\s*:\s*"(.*?)"\s*\}', s_match.group(1))
         salvaged["summary_table_data"] = [{"항목": r[0], "내용": r[1]} for r in rows]
 
-    body_matches = re.findall(r'\{\s*"photo_index"\s*:\s*(\d+).*?"subheading"\s*:\s*"(.*?)".*?"tags"\s*:\s*"(.*?)".*?"content"\s*:\s*"(.*?)"\s*\}', s, re.DOTALL)
+    body_matches = re.findall(
+        r'\{\s*"photo_index"\s*:\s*(\d+).*?"subheading"\s*:\s*"(.*?)".*?"tags"\s*:\s*"(.*?)".*?"content"\s*:\s*"(.*?)"\s*\}',
+        s,
+        re.DOTALL
+    )
     for bm in body_matches:
         salvaged["body_sections"].append({
             "photo_index": int(bm[0]),
@@ -153,7 +171,8 @@ def salvage_broken_json(raw_str):
         salvaged["review_table_data"] = [{"항목": r[0], "내용": r[1]} for r in rows]
 
     m_close = re.search(r'"closing_remarks"\s*:\s*"(.*?)"', s)
-    if m_close: salvaged["closing_remarks"] = m_close.group(1)
+    if m_close:
+        salvaged["closing_remarks"] = m_close.group(1)
 
     tag_match = re.search(r'"naver_tags"\s*:\s*\[(.*?)\]', s, re.DOTALL)
     if tag_match:
@@ -167,7 +186,7 @@ def salvage_broken_json(raw_str):
 # ==========================================
 def render_smart_copy_button(text_to_copy, button_label="📋 복사", is_table=False, table_data=None):
     btn_id = f"btn_{abs(hash(button_label + str(text_to_copy)))}"
-    
+
     if is_table and table_data:
         tsv_lines = [f"{row.get('항목', '')} : {row.get('내용', '')}" for row in table_data]
         plain_text = "\\n".join(tsv_lines).replace('"', '\\"').replace("'", "\\'").replace("\r", "")
@@ -235,6 +254,88 @@ def render_smart_copy_button(text_to_copy, button_label="📋 복사", is_table=
 
 
 # ==========================================
+# [전역 Ctrl+V 클립보드 이미지 즉시 수신 컴포넌트]
+# ==========================================
+def render_global_paste_catcher():
+    paste_js = """
+    <div id="paste-status-box" style="padding:10px 12px; border-radius:8px; background:#f8f9fa; border:1px dashed #adb5bd; font-size:13px; color:#495057; margin-bottom:6px;">
+        📋 아무데서나 <b>Ctrl + V</b> 누르면 캡처 이미지가 자동으로 담깁니다 (폴더 창 안 열림!)
+    </div>
+    <script>
+    (function() {
+        const parentDoc = window.parent.document;
+        const parentWin = window.parent;
+
+        function findTargetInput() {
+            const inputs = parentDoc.querySelectorAll('input[type="text"]');
+            for (const inp of inputs) {
+                if (inp.placeholder && inp.placeholder.includes('__PASTE_PAYLOAD__')) {
+                    return inp;
+                }
+            }
+            return null;
+        }
+
+        function setNativeValue(el, val) {
+            const setter = Object.getOwnPropertyDescriptor(parentWin.HTMLInputElement.prototype, 'value').set;
+            setter.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        if (!parentWin.__yujiPasteBound) {
+            parentWin.__yujiPasteBound = true;
+            parentDoc.addEventListener('paste', function(e) {
+                const active = parentDoc.activeElement;
+                const isTypingText = active && (
+                    active.tagName === 'TEXTAREA' ||
+                    (active.tagName === 'INPUT' && active.type !== 'file' && !(active.placeholder && active.placeholder.includes('__PASTE_PAYLOAD__')))
+                );
+                if (isTypingText) return;
+
+                const items = (e.clipboardData || e.originalEvent.clipboardData || {}).items || [];
+                const imageFiles = [];
+                for (let i = 0; i < items.length; i++) {
+                    if (items[i].type && items[i].type.indexOf('image') !== -1) {
+                        const file = items[i].getAsFile();
+                        if (file) imageFiles.push(file);
+                    }
+                }
+                if (imageFiles.length === 0) return;
+
+                e.preventDefault();
+                const statusEl = document.getElementById('paste-status-box');
+                if (statusEl) {
+                    statusEl.innerHTML = '⏳ 클립보드 이미지 ' + imageFiles.length + '장 처리 중...';
+                    statusEl.style.background = '#e7f5ff';
+                    statusEl.style.borderColor = '#339af0';
+                }
+
+                Promise.all(imageFiles.map(f => new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result);
+                    reader.readAsDataURL(f);
+                }))).then((dataUrls) => {
+                    const targetInput = findTargetInput();
+                    if (targetInput) {
+                        const payload = JSON.stringify({ ts: Date.now(), imgs: dataUrls });
+                        setNativeValue(targetInput, payload);
+                        if (statusEl) {
+                            statusEl.innerHTML = '✅ 이미지 ' + dataUrls.length + '장 추가 완료! 계속 Ctrl + V 누르셔도 됩니다.';
+                            statusEl.style.background = '#ebfbee';
+                            statusEl.style.borderColor = '#40c057';
+                        }
+                    }
+                });
+            }, true);
+        }
+    })();
+    </script>
+    """
+    st.components.v1.html(paste_js, height=52)
+
+
+# ==========================================
 # [메인 화면 구성]
 # ==========================================
 st.title("✍️ 네이버 블로그 맞춤 초안 생성기")
@@ -257,16 +358,16 @@ if rec_col2.button("🔄 최근 생성 글 복구", use_container_width=True, di
         st.warning("저장된 이전 백업이 없습니다.")
 
 category = st.selectbox(
-    "블로그 카테고리 선택", 
+    "블로그 카테고리 선택",
     [
-        "책육아", 
-        "하용이 장난감·교구", 
-        "내가 방문한 곳", 
-        "내가 써본 물건", 
-        "내가 먹은 음식", 
-        "누리와 리치", 
-        "하용이 육아", 
-        "여행", 
+        "책육아",
+        "하용이 장난감·교구",
+        "내가 방문한 곳",
+        "내가 써본 물건",
+        "내가 먹은 음식",
+        "누리와 리치",
+        "하용이 육아",
+        "여행",
         "일상"
     ]
 )
@@ -277,10 +378,65 @@ extra_notes = st.text_area("상세 메모 및 솔직 후기 팁", placeholder="�
 
 st.write("---")
 
-# 1. 정보 사진 등록
+# ==========================================
+# [전역 Ctrl+V 붙여넣기 바 & 수신 브릿지]
+# ==========================================
+st.markdown("#### ⚡ 빠른 클립보드 붙여넣기 (폴더 창 없이 바로 Ctrl+V)")
+st.session_state["paste_target"] = st.radio(
+    "붙여넣을 위치 선택",
+    ["본문 사진", "정보 사진"],
+    horizontal=True,
+    index=0 if st.session_state["paste_target"] == "본문 사진" else 1
+)
+render_global_paste_catcher()
+
+# 숨김/보조 수신용 텍스트 인풋 (CSS로 시각적 방해 최소화)
+st.markdown(
+    """
+    <style>
+    div[data-testid="stTextInput"]:has(input[placeholder*="__PASTE_PAYLOAD__"]) {
+        position: fixed;
+        left: -9999px;
+        opacity: 0;
+        height: 1px;
+        overflow: hidden;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+paste_bridge_val = st.text_input(
+    "paste_bridge",
+    value="",
+    placeholder="__PASTE_PAYLOAD__",
+    key="paste_payload_bridge_input",
+    label_visibility="collapsed"
+)
+
+if paste_bridge_val and paste_bridge_val.startswith("{"):
+    try:
+        parsed = json.loads(paste_bridge_val)
+        data_urls = parsed.get("imgs", [])
+        target_session_key = "cur_body_images" if st.session_state["paste_target"] == "본문 사진" else "cur_info_images"
+        raw_bytes_list = []
+        for du in data_urls:
+            if "," in du:
+                _, b64_part = du.split(",", 1)
+                import base64
+                raw_bytes_list.append(base64.b64decode(b64_part))
+        added_cnt = append_images_from_bytes_list(raw_bytes_list, target_session_key)
+        if added_cnt > 0:
+            st.toast(f"📋 {st.session_state['paste_target']}에 {added_cnt}장 추가됨!", icon="✅")
+            st.rerun()
+    except Exception:
+        pass
+
+st.write("---")
+
+# 1. 정보 사진 등록 (파일/ZIP 선택용 - 클릭 시에만 폴더 열림)
 st.markdown("#### 📌 메뉴판 / 스펙 / 정보 사진 (선택)")
 info_files = st.file_uploader(
-    "정보 사진 선택 (파일 선택, ZIP 또는 캡쳐 이미지 드래그/붙여넣기)", 
+    "정보 사진 파일/ZIP 선택 (클릭 시 파일창 열림)",
     type=["jpg", "jpeg", "png", "webp", "zip"],
     accept_multiple_files=True,
     key="uploader_info"
@@ -307,19 +463,23 @@ if info_files:
             im = process_to_light_image(b)
             if im:
                 parsed_info.append(im)
-    st.session_state["cur_info_images"] = parsed_info
+    if parsed_info:
+        st.session_state["cur_info_images"].extend(parsed_info)
+        st.rerun()
 
 if st.session_state["cur_info_images"]:
-    st.caption(f"등록된 정보 사진: 총 {len(st.session_state['cur_info_images'])}장")
+    ic1, ic2 = st.columns([3, 1])
+    ic1.caption(f"등록된 정보 사진: 총 {len(st.session_state['cur_info_images'])}장")
+    if ic2.button("정보 사진 비우기"):
+        st.session_state["cur_info_images"] = []
+        st.rerun()
 
 st.write("---")
 
-# 2. 본문 사진 등록
+# 2. 본문 사진 등록 (파일/ZIP 선택용)
 st.markdown("#### 📷 본문 사진 (필수)")
-st.info("💡 **팁:** 스크린샷 캡쳐 후 업로더 창에 바로 **`Ctrl + V`**를 누르거나, 여러 장을 한 번에 드래그해서 넣으세요!")
-
 body_files = st.file_uploader(
-    "본문 사진 선택 (파일 다중선택, ZIP 또는 클립보드 캡쳐 붙여넣기)", 
+    "본문 사진 파일/ZIP 다중선택 (클릭 시 파일창 열림)",
     type=["jpg", "jpeg", "png", "webp", "zip"],
     accept_multiple_files=True,
     key="uploader_body"
@@ -352,14 +512,14 @@ if body_files:
                     if im:
                         loaded_imgs.append(im)
 
-        st.session_state["cur_body_images"] = loaded_imgs
+        st.session_state["cur_body_images"].extend(loaded_imgs)
         st.session_state["processed_upload_token"] = current_token
         st.rerun()
 
 # 본문 사진 순서 조정 및 미리보기 영역
 if st.session_state["cur_body_images"]:
     img_list = st.session_state["cur_body_images"]
-    
+
     col_t1, col_t2 = st.columns([3, 1])
     col_t1.success(f"🎉 총 {len(img_list)}장의 사진이 등록되었습니다. 순서를 배치해 주세요!")
     if col_t2.button("🗑️ 사진 전체 삭제"):
@@ -373,8 +533,12 @@ if st.session_state["cur_body_images"]:
             idx = i + j
             if idx < len(img_list):
                 with cols[j]:
-                    st.image(img_list[idx], caption=f"사진 {idx+1}{' (⭐ 대표 썸네일)' if idx == 0 else ''}", use_container_width=True)
-                    
+                    st.image(
+                        img_list[idx],
+                        caption=f"사진 {idx+1}{' (⭐ 대표 썸네일)' if idx == 0 else ''}",
+                        use_container_width=True
+                    )
+
                     b_cols = st.columns(5)
                     if idx > 0:
                         if b_cols[0].button("⏮️맨앞", key=f"first_{idx}", help="1번 대표 사진으로 이동"):
@@ -408,7 +572,7 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
     if not item_name or not target_keyword:
         st.warning("명칭과 필수 키워드를 입력해 주세요.")
         st.stop()
-        
+
     if not st.session_state["cur_body_images"]:
         st.warning("본문 사진을 최소 1장 이상 등록해 주세요.")
         st.stop()
@@ -508,7 +672,7 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
             try:
                 data = salvage_broken_json(res.text)
                 st.session_state["result_data"] = data
-                
+
                 with open(BACKUP_FILE_PATH, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
             except Exception as e:
@@ -519,9 +683,9 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
 # ==========================================
 if st.session_state["result_data"]:
     data = st.session_state["result_data"]
-    
+
     st.success("🎉 작성이 완료되었습니다! 아래 항목별 복사 버튼을 눌러 에디터에 붙여넣으세요. (에디터 기본 폰트: **나눔고딕 15**로 설정해 주세요!)")
-    
+
     with st.expander("📌 네이버 추천 제목 (선택 복사)", expanded=True):
         for i, t in enumerate(data.get("titles", []), start=1):
             st.markdown(f"**{i}안:** {t}")
@@ -534,18 +698,18 @@ if st.session_state["result_data"]:
             st.markdown(f"**사진 1 태그:** `{tag_main}`")
             render_smart_copy_button(tag_main, "태그 복사")
             st.write("")
-        
+
         intro_desc = data.get("intro_description", "")
         st.markdown(f"**[도입 설명]**\n\n{intro_desc}")
         render_smart_copy_button(intro_desc, "도입 설명글 복사")
         st.write("")
-        
+
         qna_list = data.get("qna_questions", [])
         qna_txt = "\n".join(qna_list) if isinstance(qna_list, list) else str(qna_list)
         st.info(f"**[Q&A 질문 - 인용구용]**\n\n{qna_txt}")
         render_smart_copy_button(qna_txt, "Q&A 인용구 복사")
         st.write("")
-        
+
         intro_bridge = data.get("intro_bridge", "")
         st.markdown(f"**[연결 본문글]**\n\n{intro_bridge}")
         render_smart_copy_button(intro_bridge, "연결 본문글 복사")
@@ -561,22 +725,22 @@ if st.session_state["result_data"]:
         for sec in data.get("body_sections", []):
             p_idx = sec.get("photo_index", 2)
             st.markdown(f"#### 📷 본문 사진 {p_idx}")
-            
+
             sub = sec.get("subheading", "")
             if sub:
                 st.markdown(f"**소제목:** {sub}")
                 render_smart_copy_button(sub, "소제목 복사")
-                
+
             p_tag = sec.get("tags", "")
             if p_tag:
                 st.markdown(f"**사진 태그:** `{p_tag}`")
                 render_smart_copy_button(p_tag, "태그 복사")
-                
+
             content = sec.get("content", "")
             if content:
                 st.markdown(f"**본문 내용:**\n\n{content}")
                 render_smart_copy_button(content, "본문 복사")
-                
+
             st.divider()
 
     with st.expander("📊 하단 총평 표 & 솔직 후기 마무리", expanded=True):
@@ -586,7 +750,7 @@ if st.session_state["result_data"]:
                 st.markdown(f"• **{r.get('항목')}**: {r.get('내용')}")
             render_smart_copy_button("", button_label="📊 총평 표 항목/내용 텍스트 복사 (에디터 표에 참고용)", is_table=True, table_data=r_table)
             st.write("")
-            
+
         closing = data.get("closing_remarks", "")
         if closing:
             st.markdown(f"**[마무리 소감]**\n\n{closing}")
