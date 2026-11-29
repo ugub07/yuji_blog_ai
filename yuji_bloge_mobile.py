@@ -537,7 +537,7 @@ if st.session_state["result_data"]:
         
         intro_desc = data.get("intro_description", "")
         st.markdown(f"**[도입 설명]**\n\n{intro_desc}")
-            render_smart_copy_button(intro_desc, "도입 설명글 복사")
+        render_smart_copy_button(intro_desc, "도입 설명글 복사")
         st.write("")
         
         qna_list = data.get("qna_questions", [])
