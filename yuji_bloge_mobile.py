@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -12,7 +13,7 @@ warnings.filterwarnings("ignore")
 os.environ["GRPC_VERBOSITY"] = "ERROR"
 
 # ==========================================
-# [페이지 설정 및 비밀번호 보안]
+# [페이지 설정 및 2단계 보안 인증 (비번 + 매번 API 키 직접 입력)]
 # ==========================================
 st.set_page_config(
     page_title="블로그 맞춤 초안 생성기",
@@ -25,11 +26,14 @@ BACKUP_FILE_PATH = "last_blog_result.json"
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
+if "runtime_api_key" not in st.session_state:
+    st.session_state["runtime_api_key"] = ""
 
+# 1단계: 접속 비밀번호 확인
 if not st.session_state["authenticated"]:
-    st.title("🔒 블로그 생성기 로그인")
+    st.title("🔒 블로그 생성기 로그인 (1/2단계)")
     pwd = st.text_input("접속 비밀번호를 입력하세요", type="password")
-    if st.button("접속하기", use_container_width=True):
+    if st.button("다음으로", use_container_width=True):
         if pwd == MY_PASSWORD:
             st.session_state["authenticated"] = True
             st.rerun()
@@ -37,11 +41,30 @@ if not st.session_state["authenticated"]:
             st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# ==========================================
-# [설정 및 신규 유료 API 키]
-# ==========================================
-GEMINI_API_KEY = "AQ.Ab8RN6L0BRlxvtCiCV8AAE6HPgjsuqLn6UWIcQXN0_7So3THuA"
-client = genai.Client(api_key=GEMINI_API_KEY)
+# 2단계: API 키 매번 직접 입력 (파일/환경변수 저장 안 함, 새로고침 시 초기화)
+if not st.session_state["runtime_api_key"]:
+    st.title("🔑 Gemini API 키 입력 (2/2단계)")
+    st.caption("입력한 API 키는 파일이나 코드에 저장되지 않으며, 브라우저를 닫거나 새로고침하면 즉시 삭제됩니다.")
+    api_input = st.text_input(
+        "이번 세션에서 사용할 Gemini API 키를 붙여넣으세요",
+        type="password",
+        placeholder="AIza... 또는 AQ...."
+    )
+    c_login1, c_login2 = st.columns([3, 1])
+    if c_login1.button("✅ 키 적용하고 시작하기", type="primary", use_container_width=True):
+        cleaned_key = api_input.strip()
+        if cleaned_key:
+            st.session_state["runtime_api_key"] = cleaned_key
+            st.rerun()
+        else:
+            st.warning("API 키를 입력해 주세요.")
+    if c_login2.button("🔒 잠금 화면으로", use_container_width=True):
+        st.session_state["authenticated"] = False
+        st.rerun()
+    st.stop()
+
+# 현재 세션 메모리에만 존재하는 키로 클라이언트 생성
+client = genai.Client(api_key=st.session_state["runtime_api_key"])
 
 # ==========================================
 # [세션 상태 관리]
@@ -52,6 +75,10 @@ if "cur_info_images" not in st.session_state:
     st.session_state["cur_info_images"] = []
 if "processed_upload_token" not in st.session_state:
     st.session_state["processed_upload_token"] = ""
+if "processed_info_token" not in st.session_state:
+    st.session_state["processed_info_token"] = ""
+if "last_paste_ts" not in st.session_state:
+    st.session_state["last_paste_ts"] = 0
 if "result_data" not in st.session_state:
     st.session_state["result_data"] = None
 if "paste_target" not in st.session_state:
@@ -259,7 +286,7 @@ def render_smart_copy_button(text_to_copy, button_label="📋 복사", is_table=
 def render_global_paste_catcher():
     paste_js = """
     <div id="paste-status-box" style="padding:10px 12px; border-radius:8px; background:#f8f9fa; border:1px dashed #adb5bd; font-size:13px; color:#495057; margin-bottom:6px;">
-        📋 아무데서나 <b>Ctrl + V</b> 누르면 캡처 이미지가 자동으로 담깁니다 (폴더 창 안 열림!)
+        📋 아무데서나 <b>Ctrl + V</b> 누르면 캡처 이미지가 자동으로 담깁니다 (안 되면 빈 공간 클릭 후 다시 Ctrl + V)
     </div>
     <script>
     (function() {
@@ -281,54 +308,62 @@ def render_global_paste_catcher():
             setter.call(el, val);
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         }
 
-        if (!parentWin.__yujiPasteBound) {
-            parentWin.__yujiPasteBound = true;
-            parentDoc.addEventListener('paste', function(e) {
-                const active = parentDoc.activeElement;
-                const isTypingText = active && (
-                    active.tagName === 'TEXTAREA' ||
-                    (active.tagName === 'INPUT' && active.type !== 'file' && !(active.placeholder && active.placeholder.includes('__PASTE_PAYLOAD__')))
-                );
-                if (isTypingText) return;
+        function handlePasteEvent(e) {
+            const active = parentDoc.activeElement;
+            const isTypingText = active && (
+                active.tagName === 'TEXTAREA' ||
+                (active.tagName === 'INPUT' && active.type !== 'file' && !(active.placeholder && active.placeholder.includes('__PASTE_PAYLOAD__')))
+            );
+            if (isTypingText) return;
 
-                const items = (e.clipboardData || e.originalEvent.clipboardData || {}).items || [];
-                const imageFiles = [];
-                for (let i = 0; i < items.length; i++) {
-                    if (items[i].type && items[i].type.indexOf('image') !== -1) {
-                        const file = items[i].getAsFile();
-                        if (file) imageFiles.push(file);
+            const cd = e.clipboardData || (parentWin.clipboardData);
+            const items = (cd && cd.items) ? cd.items : [];
+            const imageFiles = [];
+            for (let i = 0; i < items.length; i++) {
+                if (items[i].type && items[i].type.indexOf('image') !== -1) {
+                    const file = items[i].getAsFile();
+                    if (file) imageFiles.push(file);
+                }
+            }
+            if (imageFiles.length === 0) return;
+
+            e.preventDefault();
+            const statusEl = document.getElementById('paste-status-box');
+            if (statusEl) {
+                statusEl.innerHTML = '⏳ 클립보드 이미지 ' + imageFiles.length + '장 처리 중...';
+                statusEl.style.background = '#e7f5ff';
+                statusEl.style.borderColor = '#339af0';
+            }
+
+            Promise.all(imageFiles.map(f => new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.readAsDataURL(f);
+            }))).then((dataUrls) => {
+                const targetInput = findTargetInput();
+                if (targetInput) {
+                    const payload = JSON.stringify({ ts: Date.now() + Math.random(), imgs: dataUrls });
+                    setNativeValue(targetInput, payload);
+                    setTimeout(() => {
+                        targetInput.dispatchEvent(new Event('blur', { bubbles: true }));
+                    }, 80);
+                    if (statusEl) {
+                        statusEl.innerHTML = '✅ 이미지 ' + dataUrls.length + '장 추가 완료! 계속 Ctrl + V 누르셔도 됩니다.';
+                        statusEl.style.background = '#ebfbee';
+                        statusEl.style.borderColor = '#40c057';
                     }
                 }
-                if (imageFiles.length === 0) return;
-
-                e.preventDefault();
-                const statusEl = document.getElementById('paste-status-box');
-                if (statusEl) {
-                    statusEl.innerHTML = '⏳ 클립보드 이미지 ' + imageFiles.length + '장 처리 중...';
-                    statusEl.style.background = '#e7f5ff';
-                    statusEl.style.borderColor = '#339af0';
-                }
-
-                Promise.all(imageFiles.map(f => new Promise((resolve) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(reader.result);
-                    reader.readAsDataURL(f);
-                }))).then((dataUrls) => {
-                    const targetInput = findTargetInput();
-                    if (targetInput) {
-                        const payload = JSON.stringify({ ts: Date.now(), imgs: dataUrls });
-                        setNativeValue(targetInput, payload);
-                        if (statusEl) {
-                            statusEl.innerHTML = '✅ 이미지 ' + dataUrls.length + '장 추가 완료! 계속 Ctrl + V 누르셔도 됩니다.';
-                            statusEl.style.background = '#ebfbee';
-                            statusEl.style.borderColor = '#40c057';
-                        }
-                    }
-                });
-            }, true);
+            });
         }
+
+        if (parentWin.__yujiPasteHandler) {
+            parentDoc.removeEventListener('paste', parentWin.__yujiPasteHandler, true);
+        }
+        parentWin.__yujiPasteHandler = handlePasteEvent;
+        parentDoc.addEventListener('paste', handlePasteEvent, true);
     })();
     </script>
     """
@@ -338,8 +373,16 @@ def render_global_paste_catcher():
 # ==========================================
 # [메인 화면 구성]
 # ==========================================
-st.title("✍️ 네이버 블로그 맞춤 초안 생성기")
-st.caption("나눔고딕 15 설정 | 일상 구어체 (미사여구 배제) | 하용이(24년 10월생) 연동")
+top_col1, top_col2 = st.columns([4, 1])
+with top_col1:
+    st.title("✍️ 네이버 블로그 맞춤 초안 생성기")
+    st.caption("나눔고딕 15 설정 | 일상 구어체 (미사여구 배제) | 하용이(24년 10월생) 연동")
+with top_col2:
+    st.write("")
+    if st.button("🔑 API 키 지우기 / 종료", use_container_width=True, help="현재 입력된 API 키를 메모리에서 즉시 삭제합니다."):
+        st.session_state["runtime_api_key"] = ""
+        st.session_state["authenticated"] = False
+        st.rerun()
 
 # 상시 복구 바 영역
 rec_col1, rec_col2 = st.columns([3, 1])
@@ -390,7 +433,6 @@ st.session_state["paste_target"] = st.radio(
 )
 render_global_paste_catcher()
 
-# 숨김/보조 수신용 텍스트 인풋 (CSS로 시각적 방해 최소화)
 st.markdown(
     """
     <style>
@@ -416,24 +458,26 @@ paste_bridge_val = st.text_input(
 if paste_bridge_val and paste_bridge_val.startswith("{"):
     try:
         parsed = json.loads(paste_bridge_val)
-        data_urls = parsed.get("imgs", [])
-        target_session_key = "cur_body_images" if st.session_state["paste_target"] == "본문 사진" else "cur_info_images"
-        raw_bytes_list = []
-        for du in data_urls:
-            if "," in du:
-                _, b64_part = du.split(",", 1)
-                import base64
-                raw_bytes_list.append(base64.b64decode(b64_part))
-        added_cnt = append_images_from_bytes_list(raw_bytes_list, target_session_key)
-        if added_cnt > 0:
-            st.toast(f"📋 {st.session_state['paste_target']}에 {added_cnt}장 추가됨!", icon="✅")
-            st.rerun()
+        ts_val = parsed.get("ts", 0)
+        if ts_val != st.session_state["last_paste_ts"]:
+            st.session_state["last_paste_ts"] = ts_val
+            data_urls = parsed.get("imgs", [])
+            target_session_key = "cur_body_images" if st.session_state["paste_target"] == "본문 사진" else "cur_info_images"
+            raw_bytes_list = []
+            for du in data_urls:
+                if "," in du:
+                    _, b64_part = du.split(",", 1)
+                    raw_bytes_list.append(base64.b64decode(b64_part))
+            added_cnt = append_images_from_bytes_list(raw_bytes_list, target_session_key)
+            if added_cnt > 0:
+                st.toast(f"📋 {st.session_state['paste_target']}에 {added_cnt}장 추가됨!", icon="✅")
+                st.rerun()
     except Exception:
         pass
 
 st.write("---")
 
-# 1. 정보 사진 등록 (파일/ZIP 선택용 - 클릭 시에만 폴더 열림)
+# 1. 정보 사진 등록 (파일/ZIP 선택용)
 st.markdown("#### 📌 메뉴판 / 스펙 / 정보 사진 (선택)")
 info_files = st.file_uploader(
     "정보 사진 파일/ZIP 선택 (클릭 시 파일창 열림)",
@@ -443,35 +487,39 @@ info_files = st.file_uploader(
 )
 
 if info_files:
-    parsed_info = []
-    for f in info_files:
-        f.seek(0)
-        b = f.read()
-        if f.name.lower().endswith(".zip"):
-            try:
-                with zipfile.ZipFile(io.BytesIO(b)) as z:
-                    for filename in sorted(z.namelist(), key=natural_sort_key):
-                        if "__MACOSX" in filename or filename.startswith("."):
-                            continue
-                        if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                            im = process_to_light_image(z.read(filename))
-                            if im:
-                                parsed_info.append(im)
-            except Exception:
-                pass
-        else:
-            im = process_to_light_image(b)
-            if im:
-                parsed_info.append(im)
-    if parsed_info:
-        st.session_state["cur_info_images"].extend(parsed_info)
-        st.rerun()
+    info_token = "|".join([f"{f.name}_{f.size}" for f in info_files])
+    if st.session_state["processed_info_token"] != info_token:
+        parsed_info = []
+        for f in info_files:
+            f.seek(0)
+            b = f.read()
+            if f.name.lower().endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(io.BytesIO(b)) as z:
+                        for filename in sorted(z.namelist(), key=natural_sort_key):
+                            if "__MACOSX" in filename or filename.startswith("."):
+                                continue
+                            if filename.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                im = process_to_light_image(z.read(filename))
+                                if im:
+                                    parsed_info.append(im)
+                except Exception:
+                    pass
+            else:
+                im = process_to_light_image(b)
+                if im:
+                    parsed_info.append(im)
+        if parsed_info:
+            st.session_state["cur_info_images"].extend(parsed_info)
+            st.session_state["processed_info_token"] = info_token
+            st.rerun()
 
 if st.session_state["cur_info_images"]:
     ic1, ic2 = st.columns([3, 1])
     ic1.caption(f"등록된 정보 사진: 총 {len(st.session_state['cur_info_images'])}장")
     if ic2.button("정보 사진 비우기"):
         st.session_state["cur_info_images"] = []
+        st.session_state["processed_info_token"] = ""
         st.rerun()
 
 st.write("---")
@@ -577,13 +625,15 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
         st.warning("본문 사진을 최소 1장 이상 등록해 주세요.")
         st.stop()
 
-    with st.spinner(f"⚡ 사진 {len(st.session_state['cur_body_images'])}장 분석 및 찐후기 스타일 작성 중..."):
-        pasted_images = st.session_state["cur_body_images"]
-        info_images = st.session_state["cur_info_images"]
+    pasted_images = st.session_state["cur_body_images"]
+    info_images = st.session_state["cur_info_images"]
 
-        system_instruction = f"""
+    status_placeholder = st.empty()
+    status_placeholder.info(f"⚡ Gemini에게 사진(본문 {len(pasted_images)}장, 정보 {len(info_images)}장) 분석 요청 중입니다. 사진이 많으면 20~50초 정도 걸릴 수 있어요.")
+
+    system_instruction = f"""
 너는 네이버 블로그 스마트블록 상위 노출과 VIEW 탭 장악을 전문으로 하는 인기 파워 인플루언서야.
-작성자 본인(유지)은 2024년 10월 22일생 딸 **하용이**를 키우고 있는 엄마야. 
+작성자 본인(유지)은 2024년 10월 22일생 딸 **하용이**를 키우고 있는 엄마야.
 현재 선택된 카테고리: [{category}]에 맞춰 전체적인 뉘앙스와 브릿지 문구를 완전히 다르게 설정해서 작성해.
 
 [작성 스타일 및 어조 절대 원칙]
@@ -592,9 +642,9 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
 3. [감정 이모티콘 자연스럽게 배치]: 상황에 맞춰 `ㅎㅎ`, `ㅋㅋㅋ`, `ㅠㅠ`를 문장 끝에 자연스럽게 섞을 것.
 4. [선택적 소제목 & 겹치지 않는 태그]: 모든 사진마다 강제로 소제목을 붙이지 말고, 글의 흐름상 전환점이 되는 중요 구간에만 검색 유입 키워드가 녹아든 찰진 소제목을 배치할 것 (성의 없는 '안내판 사진' 같은 제목 절대 금지). 사진 태그도 중복 없이 각 사진 디테일에 맞게 다르게 부여할 것.
 5. [카테고리별 맞춤 뉘앙스]: 
-   - 책육아 / 하용이 장난감·교구: 하용이 개월 수 연계 반응, 구/신버전 차이, AS, 당근 꿀팁 등.
-   - 내가 방문한 곳 / 여행 / 누리와 리치: 주차, 웨이팅, 동선 꿀팁 위주 (책 관련 엉뚱한 브릿지 절대 금지).
-   - 내가 써본 물건 / 내가 먹은 음식 / 하용이 육아 / 일상: 뼈 때리는 장단점과 실사용 레시피/팁.
+  - 책육아 / 하용이 장난감·교구: 하용이 개월 수 연계 반응, 구/신버전 차이, AS, 당근 꿀팁 등.
+  - 내가 방문한 곳 / 여행 / 누리와 리치: 주차, 웨이팅, 동선 꿀팁 위주 (책 관련 엉뚱한 브릿지 절대 금지).
+  - 내가 써본 물건 / 내가 먹은 음식 / 하용이 육아 / 일상: 뼈 때리는 장단점과 실사용 레시피/팁.
 6. [절대 금지 어휘]: '제격이에요', '쏙쏙 골라', '시선을 사로잡는', '고사리손', '이해가 쏙쏙 돼요', '취향 저격', '꿀템', '대박', '침 꼴깍 삼키며', '큰 축복 같아요', '다채로운', '소장 가치', '~했답니다', '~느낌이었답니다'
 7. [태그 # 기호 금지]: 해시태그 '#' 없이 순수 단어만 작성.
 
@@ -635,7 +685,7 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
 }}
 """
 
-        prompt_text = f"""
+    prompt_text = f"""
 [카테고리]: {category}
 [장소/상호/교구/제품명]: {item_name}
 [필수 핵심 키워드]: {target_keyword}
@@ -647,36 +697,41 @@ if st.button("✨ 블로그 맞춤 초안 생성하기", type="primary", use_con
 순수 JSON 형식으로 응답해줘.
 """
 
-        payload = [prompt_text]
-        if info_images:
-            payload.append("\n[메뉴판/정보 사진]:\n")
-            payload.extend(info_images)
-        payload.append("\n[본문 포스팅 사진]:\n")
-        payload.extend(pasted_images)
+    payload = [prompt_text]
+    if info_images:
+        payload.append("\n[메뉴판/정보 사진]:\n")
+        payload.extend(info_images)
+    payload.append("\n[본문 포스팅 사진]:\n")
+    payload.extend(pasted_images)
 
-        res = None
-        try:
-            res = client.models.generate_content(
-                model='gemini-3.8-flash',
-                contents=payload,
-                config=dict(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    max_output_tokens=8192
-                )
+    res = None
+    try:
+        res = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=payload,
+            config=dict(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                max_output_tokens=8192
             )
+        )
+    except Exception as e:
+        status_placeholder.empty()
+        st.error(f"API 호출 오류가 발생했습니다 (API 키가 올바른지 확인해 주세요): {e}")
+
+    if res and res.text:
+        try:
+            data = salvage_broken_json(res.text)
+            st.session_state["result_data"] = data
+            with open(BACKUP_FILE_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            status_placeholder.empty()
         except Exception as e:
-            st.error(f"호출 오류가 발생했습니다: {e}")
-
-        if res and res.text:
-            try:
-                data = salvage_broken_json(res.text)
-                st.session_state["result_data"] = data
-
-                with open(BACKUP_FILE_PATH, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                st.error(f"결과 데이터 복구 실패: {e}")
+            status_placeholder.empty()
+            st.error(f"결과 데이터 복구 실패: {e}")
+    elif res is not None:
+        status_placeholder.empty()
+        st.warning("모델에서 빈 응답을 반환했습니다. 사진 수를 줄이거나 다시 시도해 주세요.")
 
 # ==========================================
 # [결과 출력 리스트 렌더링 (나눔고딕 15 적용 안내)]
