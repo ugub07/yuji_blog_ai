@@ -79,14 +79,12 @@ if "processed_info_token" not in st.session_state:
     st.session_state["processed_info_token"] = ""
 if "last_paste_ts" not in st.session_state:
     st.session_state["last_paste_ts"] = 0
+if "last_processed_payload" not in st.session_state:
+    st.session_state["last_processed_payload"] = ""
 if "result_data" not in st.session_state:
     st.session_state["result_data"] = None
 if "paste_target" not in st.session_state:
     st.session_state["paste_target"] = "본문 사진"
-if "paste_target_radio" not in st.session_state:
-    st.session_state["paste_target_radio"] = "본문 사진"
-if "paste_payload_bridge_input" not in st.session_state:
-    st.session_state["paste_payload_bridge_input"] = ""
 
 
 # ==========================================
@@ -323,7 +321,7 @@ def render_global_paste_catcher():
             );
             if (isTypingText) return;
 
-            const cd = e.clipboardData || (parentWin.clipboardData);
+            const cd = e.clipboardData || parentWin.clipboardData;
             const items = (cd && cd.items) ? cd.items : [];
             const imageFiles = [];
             for (let i = 0; i < items.length; i++) {
@@ -459,7 +457,12 @@ paste_bridge_val = st.text_input(
     label_visibility="collapsed"
 )
 
-if paste_bridge_val and paste_bridge_val.startswith("{"):
+if (
+    paste_bridge_val
+    and paste_bridge_val.startswith("{")
+    and paste_bridge_val != st.session_state["last_processed_payload"]
+):
+    st.session_state["last_processed_payload"] = paste_bridge_val
     try:
         parsed = json.loads(paste_bridge_val)
         ts_val = parsed.get("ts", 0)
@@ -473,14 +476,11 @@ if paste_bridge_val and paste_bridge_val.startswith("{"):
                     _, b64_part = du.split(",", 1)
                     raw_bytes_list.append(base64.b64decode(b64_part))
             added_cnt = append_images_from_bytes_list(raw_bytes_list, target_session_key)
-            st.session_state["paste_payload_bridge_input"] = ""
             if added_cnt > 0:
                 st.toast(f"📋 {st.session_state['paste_target']}에 {added_cnt}장 추가됨!", icon="✅")
                 st.rerun()
-        else:
-            st.session_state["paste_payload_bridge_input"] = ""
     except Exception:
-        st.session_state["paste_payload_bridge_input"] = ""
+        pass
 
 st.write("---")
 
