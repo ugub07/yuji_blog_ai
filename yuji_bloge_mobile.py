@@ -83,6 +83,10 @@ if "result_data" not in st.session_state:
     st.session_state["result_data"] = None
 if "paste_target" not in st.session_state:
     st.session_state["paste_target"] = "본문 사진"
+if "paste_target_radio" not in st.session_state:
+    st.session_state["paste_target_radio"] = "본문 사진"
+if "paste_payload_bridge_input" not in st.session_state:
+    st.session_state["paste_payload_bridge_input"] = ""
 
 
 # ==========================================
@@ -425,12 +429,13 @@ st.write("---")
 # [전역 Ctrl+V 붙여넣기 바 & 수신 브릿지]
 # ==========================================
 st.markdown("#### ⚡ 빠른 클립보드 붙여넣기 (폴더 창 없이 바로 Ctrl+V)")
-st.session_state["paste_target"] = st.radio(
+selected_paste_target = st.radio(
     "붙여넣을 위치 선택",
     ["본문 사진", "정보 사진"],
     horizontal=True,
-    index=0 if st.session_state["paste_target"] == "본문 사진" else 1
+    key="paste_target_radio"
 )
+st.session_state["paste_target"] = selected_paste_target
 render_global_paste_catcher()
 
 st.markdown(
@@ -449,7 +454,6 @@ st.markdown(
 )
 paste_bridge_val = st.text_input(
     "paste_bridge",
-    value="",
     placeholder="__PASTE_PAYLOAD__",
     key="paste_payload_bridge_input",
     label_visibility="collapsed"
@@ -459,21 +463,24 @@ if paste_bridge_val and paste_bridge_val.startswith("{"):
     try:
         parsed = json.loads(paste_bridge_val)
         ts_val = parsed.get("ts", 0)
-        if ts_val != st.session_state["last_paste_ts"]:
+        data_urls = parsed.get("imgs", [])
+        if isinstance(data_urls, list) and 0 < len(data_urls) <= 20 and ts_val != st.session_state["last_paste_ts"]:
             st.session_state["last_paste_ts"] = ts_val
-            data_urls = parsed.get("imgs", [])
             target_session_key = "cur_body_images" if st.session_state["paste_target"] == "본문 사진" else "cur_info_images"
             raw_bytes_list = []
             for du in data_urls:
-                if "," in du:
+                if isinstance(du, str) and "," in du:
                     _, b64_part = du.split(",", 1)
                     raw_bytes_list.append(base64.b64decode(b64_part))
             added_cnt = append_images_from_bytes_list(raw_bytes_list, target_session_key)
+            st.session_state["paste_payload_bridge_input"] = ""
             if added_cnt > 0:
                 st.toast(f"📋 {st.session_state['paste_target']}에 {added_cnt}장 추가됨!", icon="✅")
                 st.rerun()
+        else:
+            st.session_state["paste_payload_bridge_input"] = ""
     except Exception:
-        pass
+        st.session_state["paste_payload_bridge_input"] = ""
 
 st.write("---")
 
@@ -515,12 +522,24 @@ if info_files:
             st.rerun()
 
 if st.session_state["cur_info_images"]:
+    info_list = st.session_state["cur_info_images"]
     ic1, ic2 = st.columns([3, 1])
-    ic1.caption(f"등록된 정보 사진: 총 {len(st.session_state['cur_info_images'])}장")
+    ic1.caption(f"등록된 정보 사진: 총 {len(info_list)}장")
     if ic2.button("정보 사진 비우기"):
         st.session_state["cur_info_images"] = []
         st.session_state["processed_info_token"] = ""
         st.rerun()
+
+    for i in range(0, len(info_list), 4):
+        cols = st.columns(4)
+        for j in range(4):
+            idx = i + j
+            if idx < len(info_list):
+                with cols[j]:
+                    st.image(info_list[idx], caption=f"정보 {idx+1}", use_container_width=True)
+                    if st.button("❌ 삭제", key=f"del_info_{idx}", use_container_width=True):
+                        info_list.pop(idx)
+                        st.rerun()
 
 st.write("---")
 
